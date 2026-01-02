@@ -6,6 +6,7 @@ defmodule Item do
     field :half_embedding, Pgvector.Ecto.HalfVector
     field :binary_embedding, Pgvector.Ecto.Bit
     field :sparse_embedding, Pgvector.Ecto.SparseVector
+    field :labels, {:array, :integer}
   end
 end
 
@@ -18,15 +19,15 @@ defmodule EctoTest do
   setup_all do
     Ecto.Adapters.SQL.query!(Repo, "CREATE EXTENSION IF NOT EXISTS vector", [])
     Ecto.Adapters.SQL.query!(Repo, "DROP TABLE IF EXISTS ecto_items", [])
-    Ecto.Adapters.SQL.query!(Repo, "CREATE TABLE ecto_items (id bigserial primary key, embedding vector(3), half_embedding halfvec(3), binary_embedding bit(3), sparse_embedding sparsevec(3))", [])
+    Ecto.Adapters.SQL.query!(Repo, "CREATE TABLE ecto_items (id bigserial primary key, embedding vector(3), half_embedding halfvec(3), binary_embedding bit(3), sparse_embedding sparsevec(3), labels smallint[])", [])
     create_items()
     :ok
   end
 
   defp create_items do
-    Repo.insert(%Item{embedding: Pgvector.new([1, 1, 1]), half_embedding: Pgvector.HalfVector.new([1, 1, 1]), binary_embedding: <<0::1, 0::1, 0::1>>, sparse_embedding: Pgvector.SparseVector.new([1, 1, 1])})
-    Repo.insert(%Item{embedding: [2, 2, 3], half_embedding: [2, 2, 3], binary_embedding: <<1::1, 0::1, 1::1>>, sparse_embedding: [2, 2, 3]})
-    Repo.insert(%Item{embedding: Nx.tensor([1, 1, 2], type: :f32), half_embedding: Nx.tensor([1, 1, 2], type: :f16), binary_embedding: <<1::1, 1::1, 1::1>>, sparse_embedding: Nx.tensor([1, 1, 2], type: :f32)})
+    Repo.insert(%Item{embedding: Pgvector.new([1, 1, 1]), half_embedding: Pgvector.HalfVector.new([1, 1, 1]), binary_embedding: <<0::1, 0::1, 0::1>>, sparse_embedding: Pgvector.SparseVector.new([1, 1, 1]), labels: [1, 2]})
+    Repo.insert(%Item{embedding: [2, 2, 3], half_embedding: [2, 2, 3], binary_embedding: <<1::1, 0::1, 1::1>>, sparse_embedding: [2, 2, 3], labels: [2, 3]})
+    Repo.insert(%Item{embedding: Nx.tensor([1, 1, 2], type: :f32), half_embedding: Nx.tensor([1, 1, 2], type: :f16), binary_embedding: <<1::1, 1::1, 1::1>>, sparse_embedding: Nx.tensor([1, 1, 2], type: :f32), labels: [1, 3]})
   end
 
   test "vector l2 distance" do
@@ -121,5 +122,55 @@ defmodule EctoTest do
     embedding = [1, 1, 1]
     items = Repo.all(from i in Item, where: i.embedding == ^embedding)
     assert Enum.map(items, fn v -> v.id end) == [1]
+  end
+
+  test "label overlap" do
+    # Find items with label 1
+    items = Repo.all(from i in Item, where: label_overlap(i.labels, ^[1]), order_by: i.id)
+    assert Enum.map(items, fn v -> v.id end) == [1, 3]
+
+    # Find items with label 2
+    items = Repo.all(from i in Item, where: label_overlap(i.labels, ^[2]), order_by: i.id)
+    assert Enum.map(items, fn v -> v.id end) == [1, 2]
+
+    # Find items with label 3
+    items = Repo.all(from i in Item, where: label_overlap(i.labels, ^[3]), order_by: i.id)
+    assert Enum.map(items, fn v -> v.id end) == [2, 3]
+  end
+
+  test "label overlap with multiple labels" do
+    # Find items with labels 1 OR 2
+    items = Repo.all(from i in Item, where: label_overlap(i.labels, ^[1, 2]), order_by: i.id)
+    assert Enum.map(items, fn v -> v.id end) == [1, 2, 3]
+
+    # Find items with labels 2 OR 3
+    items = Repo.all(from i in Item, where: label_overlap(i.labels, ^[2, 3]), order_by: i.id)
+    assert Enum.map(items, fn v -> v.id end) == [1, 2, 3]
+  end
+
+  test "label overlap with vector distance" do
+    # Find items with label 1, ordered by distance
+    items = Repo.all(from i in Item,
+                     where: label_overlap(i.labels, ^[1]),
+                     order_by: l2_distance(i.embedding, ^Pgvector.new([1, 1, 1])),
+                     limit: 5)
+    assert Enum.map(items, fn v -> v.id end) == [1, 3]
+
+    # Find items with label 2, ordered by distance
+    items = Repo.all(from i in Item,
+                     where: label_overlap(i.labels, ^[2]),
+                     order_by: l2_distance(i.embedding, ^Pgvector.new([1, 1, 1])),
+                     limit: 5)
+    assert Enum.map(items, fn v -> v.id end) == [1, 2]
+  end
+
+  test "create_diskann_index" do
+    # Basic vector index
+    sql = create_diskann_index("items", "embedding", "vector_cosine_ops")
+    assert sql == "CREATE INDEX ON items USING diskann (embedding vector_cosine_ops)"
+
+    # Index with label filtering
+    sql = create_diskann_index("items", "embedding", "vector_cosine_ops", labels: "labels")
+    assert sql == "CREATE INDEX ON items USING diskann (embedding vector_cosine_ops, labels)"
   end
 end
